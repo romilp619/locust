@@ -11,13 +11,13 @@ from contextlib import suppress
 
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import MQTTErrorCode
+from paho.mqtt.subscribeoptions import SubscribeOptions
 
 if typing.TYPE_CHECKING:
     from paho.mqtt.client import MQTTMessageInfo
     from paho.mqtt.enums import MQTTProtocolVersion
     from paho.mqtt.properties import Properties
     from paho.mqtt.reasoncodes import ReasonCode
-    from paho.mqtt.subscribeoptions import SubscribeOptions
 
 
 # A SUBACK response for MQTT 3.1.1 can only contain 0x00, 0x01, 0x02, or 0x80.
@@ -474,20 +474,20 @@ class MqttClient(mqtt.Client):
         set up & fire Locust events.
         """
         start_time = time.time()
-        subscribe_topic = topic if isinstance(topic, str) else topic[0][0]
+        subscribe_topic, subscribe_qos = self._subscription_topic_and_qos(topic, qos, options)
 
         result, mid = super().subscribe(topic, qos, options, properties)  # type: ignore[arg-type]
 
         if result != mqtt.MQTT_ERR_SUCCESS:
             self.environment.events.request.fire(
                 request_type=REQUEST_TYPE,
-                name=self._generate_event_name("subscribe", qos, subscribe_topic),
+                name=self._generate_event_name("subscribe", subscribe_qos, subscribe_topic),
                 response_time=0,
                 response_length=0,
                 exception=result,
                 context={
                     "client_id": self.client_id,
-                    "qos": qos,
+                    "qos": subscribe_qos,
                     "topic": subscribe_topic,
                     "start_time": start_time,
                 },
@@ -496,21 +496,53 @@ class MqttClient(mqtt.Client):
             # QoS 0 subscriptions do not have a mid, so we'll just fire a success event immediately
             self.environment.events.request.fire(
                 request_type=REQUEST_TYPE,
-                name=self._generate_event_name("subscribe", qos, subscribe_topic),
+                name=self._generate_event_name("subscribe", subscribe_qos, subscribe_topic),
                 response_time=(time.time() - start_time) * 1000,
                 response_length=0,
                 exception=None,
                 context={
                     "client_id": self.client_id,
-                    "qos": qos,
+                    "qos": subscribe_qos,
                     "topic": subscribe_topic,
                     "start_time": start_time,
                 },
             )
         else:
-            self._subscribe_requests[mid] = (qos, subscribe_topic, start_time)
+            self._subscribe_requests[mid] = (subscribe_qos, subscribe_topic, start_time)
 
         return result, mid
+
+    @staticmethod
+    def _subscription_topic_and_qos(
+        topic: str
+        | tuple[str, int]
+        | tuple[str, SubscribeOptions]
+        | list[tuple[str, int]]
+        | list[tuple[str, SubscribeOptions]],
+        qos: int,
+        options: SubscribeOptions | None,
+    ) -> tuple[str, int]:
+        """Return the topic and QoS that a subscribe() call should be reported under.
+
+        paho-mqtt accepts several call forms, and the QoS may be carried inside a
+        tuple or a list instead of the qos argument:
+
+        * subscribe("topic", qos) or subscribe("topic", options=SubscribeOptions(qos=...))
+        * subscribe(("topic", qos)) or subscribe(("topic", SubscribeOptions(qos=...)))
+        * subscribe([("topic", qos), ...]) or subscribe([("topic", SubscribeOptions(qos=...)), ...])
+
+        For a list of subscriptions the first topic is used, as before.
+        """
+        if isinstance(topic, str):
+            if options is not None:
+                return topic, options.QoS
+            return topic, qos
+
+        first = topic if isinstance(topic, tuple) else topic[0]
+        subscribe_topic, requested = first
+        if isinstance(requested, SubscribeOptions):
+            return subscribe_topic, requested.QoS
+        return subscribe_topic, requested
 
 
 class MqttUser(User):
